@@ -1,6 +1,6 @@
 {
-  "updated_at": "2026-12-08 09:01:33",
-  "source_file": "inventariobodega_08-12-2026 11_55_12.xlsx",
+  "updated_at": "2026-12-08 09:07:17",
+  "source_file": "inventariobodega_08-12-2026 12_01_00.xlsx",
   "source_file_packs": "informeStockPacks.xlsx",
   "bodega": "BODEGA UNIVERSAL",
   "rows_read": 4776,
@@ -407,7 +407,7 @@
     "140202205000": 23,
     "140202205010": 4,
     "140103002005": 31,
-    "140104002005": 5,
+    "140104002005": 3,
     "140104002000": 64,
     "140104002010": 26,
     "600903001050": 5,
