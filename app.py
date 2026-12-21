@@ -8201,6 +8201,545 @@ def page_sorting_admin(inv_map_sku, barcode_to_sku):
         st.rerun()
 
 
+# =========================
+# AUDITORÍA PICKING — SOLO LECTURA DE RESPALDOS
+# =========================
+# Este módulo no crea tablas, no modifica tareas, no encola eventos y no
+# escribe en Google Sheets. Reutiliza la cola local y las consultas GET ya existentes.
+_AUDIT_COLUMNS = [
+    "Fecha", "Hora (Chile)", "Puesto / rol", "Movimiento", "Tanda", "Nombre tanda",
+    "OT", "SKU", "Producto", "Solicitado", "Confirmado", "Faltante",
+    "Estado", "Modo", "Motivo", "Nota / detalle", "Origen", "Sincronización",
+    "Tipo de evento", "ID evento", "Fecha fuente",
+]
+
+def _audit_datetime(value):
+    """Normaliza ISO con offset a hora Chile. Una fecha sin offset se trata
+    como local, de acuerdo con el formato histórico del WMS."""
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        if CL_TZ is not None and t.tzinfo is not None:
+            t = t.astimezone(CL_TZ)
+        return t
+    except (TypeError, ValueError):
+        return None
+
+
+def _audit_batch_key(ev):
+    return _picking_clean(ev.get("backup_lote_key") or ev.get("batch_key") or ev.get("lote_id"))
+
+
+def _audit_is_picking(ev):
+    source = _picking_clean(ev.get("event_source"))
+    return (not source or source == "streamlit_picking_aurora") and _audit_batch_key(ev).startswith("PK-")
+
+
+def _audit_when(ev):
+    """Fecha de acción cuando está disponible; si no, hora del evento/cola.
+    received_at es último recurso y se identifica como tal."""
+    typ = _picking_clean(ev.get("event_type"))
+    status = _picking_clean(ev.get("status")).upper()
+    fields = []
+    if typ == "picking_task_state":
+        if status in {"DONE", "INCIDENCE"}:
+            fields.append("decided_at")
+        elif status == "PENDING":
+            fields.append("defer_at")
+    elif typ == "picking_incidence_state":
+        fields.append("incidence_created_at")
+    elif typ == "picking_ot_state" and status == "PICKED":
+        fields.append("closed_at")
+    fields += ["created_at", "queued_at", "received_at"]
+    for field in fields:
+        ts = _audit_datetime(ev.get(field))
+        if ts is not None:
+            return ts, field
+    return None, ""
+
+
+def _audit_int(value):
+    if value is None or value == "":
+        return None
+    try:
+        x = float(value)
+        return int(x) if math.isfinite(x) and x.is_integer() else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _audit_event_id(ev):
+    uid = _picking_clean(ev.get("event_uid"))
+    key = _picking_clean(ev.get("event_key"))
+    if uid:
+        return uid
+    if key:
+        return key.removeprefix("UID:")
+    return ""
+
+
+def _audit_local_events(day):
+    """Consulta la cola tal como está, incluyendo enviados, pendientes y fallidos.
+    El intervalo adyacente permite normalizar cambios de fecha por zona horaria."""
+    from datetime import timedelta
+    selected = datetime.fromisoformat(str(day)).date()
+    lower = (selected - timedelta(days=1)).isoformat()
+    upper = (selected + timedelta(days=1)).isoformat()
+    from pathlib import Path
+    events, invalid = [], 0
+    uri = Path(DB_NAME).resolve().as_uri() + "?mode=ro"
+    # El módulo no puede escribir, aunque se introdujera otra consulta por error.
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            """SELECT id,event_type,payload_json,status,created_at
+                 FROM picking_backup_queue
+                WHERE substr(created_at,1,10) BETWEEN ? AND ?
+                ORDER BY id""",
+            (lower, upper),
+        ).fetchall()
+    finally:
+        conn.close()
+    for qid, event_type, payload_json, state, queued_at in rows:
+        try:
+            v = json.loads(payload_json or "{}")
+            if not isinstance(v, dict):
+                raise ValueError("payload no es objeto")
+        except (TypeError, ValueError):
+            invalid += 1
+            continue
+        ev = {"queue_id": qid, "queued_at": queued_at, **v, "event_type": event_type}
+        ev["_audit_local"] = True
+        ev["_audit_sync"] = str(state or "")
+        if _audit_is_picking(ev):
+            # Los items de snapshots no se muestran como movimientos; basta la
+            # metadata del evento. No retener grandes copias en session_state.
+            ev.pop("items", None)
+            ev.pop("raw_json", None)
+            events.append(ev)
+    return events, invalid
+
+
+def _audit_merge(local_events, remote_events):
+    """Deduplica solo IDs persistentes. No usa SKU/cantidad/hora como identidad
+    porque distintas acciones legítimas pueden compartir esos campos."""
+    entries, by_id = [], {}
+    for raw, remote in [(r, False) for r in local_events] + [(r, True) for r in remote_events]:
+        ev = _normalize_picking_sheet_event(raw)
+        if not _audit_is_picking(ev):
+            continue
+        eid = _audit_event_id(ev)
+        if eid and eid in by_id:
+            current = entries[by_id[eid]]
+            if remote:
+                current["_audit_remote"] = True
+            # Conservamos el estado de sincronización real que aporta SQLite.
+            if ev.get("_audit_local"):
+                current["_audit_local"] = True
+                current["_audit_sync"] = ev.get("_audit_sync")
+            continue
+        ev["_audit_remote"] = remote
+        if eid:
+            by_id[eid] = len(entries)
+        entries.append(ev)
+    return entries
+
+
+def _audit_record(ev):
+    """Transforma estados respaldados en una vista legible sin inventar autoría.
+    Las filas técnicas se distinguen de movimientos operativos."""
+    ts, time_field = _audit_when(ev)
+    if ts is None:
+        return None, True
+    typ = _picking_clean(ev.get("event_type"))
+    status = _picking_clean(ev.get("status"))
+    upper = status.upper()
+    actor = _picking_clean(ev.get("picker_name") or ev.get("usuario"))
+    modo = _picking_clean(ev.get("confirm_mode"))
+    reason = _picking_clean(ev.get("reason") or ev.get("motivo_snapshot"))
+    # No inferimos una persona física a partir de un puesto ni de un estado.
+    actor = actor or "No registrado"
+    note = _picking_clean(ev.get("note") or ev.get("comentario"))
+    technical = False
+    qty_total = _audit_int(ev.get("qty_total"))
+    qty_picked = _audit_int(ev.get("qty_picked"))
+    qty_missing = _audit_int(ev.get("qty_missing"))
+    if typ == "picking_task_state":
+        if upper == "DONE" and ev.get("decided_at"):
+            movement = "Confirmación de picking"
+            if modo == "MANUAL_NO_EAN":
+                movement = "Confirmación sin EAN"
+        elif upper == "INCIDENCE":
+            # Existe otro registro (picking_incidence_state) con motivo y nota.
+            movement = "Estado de tarea con incidencia"
+            technical = True
+        elif upper == "PENDING":
+            movement = "Estado pendiente / cambio de orden"
+            technical = True
+            note = note or "Estado respaldado; una rotación puede generar múltiples filas."
+        else:
+            movement = "Estado de tarea"
+            technical = True
+        if upper in {"DONE", "INCIDENCE"} and qty_missing is None and qty_total is not None and qty_picked is not None:
+            qty_missing = qty_total - qty_picked
+    elif typ == "picking_incidence_state":
+        movement = "Incidencia sin EAN" if reason.upper() == "SIN_EAN" else "Incidencia registrada"
+    elif typ == "picking_ot_state":
+        movement = "Cierre de OT" if upper == "PICKED" else "Estado de OT"
+        technical = upper != "PICKED"
+    elif typ == "lote_creado":
+        movement = "Tanda creada"
+        qty_total = _audit_int(ev.get("total_unidades"))
+        note = " | ".join(x for x in [
+            _picking_clean(ev.get("archivo")),
+            "Pickeadores: " + _picking_clean(ev.get("picker_names")) if ev.get("picker_names") else "",
+            "Modelo: " + _picking_clean(ev.get("model")) if ev.get("model") else "",
+        ] if x)
+    elif typ == "lote_cerrado":
+        movement = "Tanda cerrada"
+    elif typ == "lote_eliminado":
+        movement = "Tanda eliminada"
+    elif typ == "lote_snapshot_completo":
+        if reason.upper() == "REASIGNACION_ADMIN":
+            movement = "Respaldo por reasignación"
+            note = "El respaldo confirma una reasignación; no identifica por sí solo cada responsable o destino."
+        else:
+            movement = "Respaldo completo"
+        technical = True
+        qty_total = _audit_int(ev.get("unidades_total"))
+    elif typ == "lote_snapshot_chunk":
+        movement = "Fragmento de respaldo"
+        technical = True
+        note = f"Fragmento {ev.get('chunk_index','')} de {ev.get('chunk_total','')}"
+        # No es una nueva operación ni una cantidad incremental.
+        qty_total = None
+    else:
+        movement = typ or "Evento sin tipo"
+        technical = True
+    local = bool(ev.get("_audit_local"))
+    remote = bool(ev.get("_audit_remote"))
+    origin = "Local + Sheets" if local and remote else ("Sheets" if remote else "Local")
+    sync = {"sent": "Enviado", "pending": "Pendiente", "failed": "Error"}.get(ev.get("_audit_sync"), "")
+    if remote:
+        sync = "En Sheets"
+    row = {
+        "Fecha": ts.date().isoformat(), "Hora (Chile)": ts.strftime("%H:%M:%S"),
+        "Puesto / rol": actor, "Movimiento": movement,
+        "Tanda": _audit_batch_key(ev),
+        "Nombre tanda": _picking_clean(ev.get("batch_label") or ev.get("lote_nombre")),
+        "OT": _picking_clean(ev.get("ot_code")),
+        "SKU": _picking_clean(ev.get("sku_ml") or ev.get("sku")),
+        "Producto": _picking_clean(ev.get("title_tec") or ev.get("title_ml") or ev.get("descripcion")),
+        "Solicitado": qty_total, "Confirmado": qty_picked, "Faltante": qty_missing,
+        "Estado": status, "Modo": modo, "Motivo": reason, "Nota / detalle": note,
+        "Origen": origin, "Sincronización": sync,
+        "Tipo de evento": typ, "ID evento": _audit_event_id(ev), "Fecha fuente": time_field,
+    }
+    return row, technical
+
+
+def _audit_day_rows(local_events, remote_events, day):
+    ops, technical, undated = [], [], 0
+    for ev in _audit_merge(local_events, remote_events):
+        row, is_technical = _audit_record(ev)
+        if row is None:
+            undated += 1
+        elif row["Fecha"] == str(day):
+            (technical if is_technical else ops).append(row)
+    for rows in (ops, technical):
+        rows.sort(key=lambda x: (x["Fecha"], x["Hora (Chile)"], x["ID evento"]), reverse=True)
+    return ops, technical, undated
+
+
+def _audit_lote_candidates(lotes, day, local_events):
+    """Sugiere tandas que pudieron tener actividad en el día.
+    No excluye registros si no conoce con certeza el cierre."""
+    selected = datetime.fromisoformat(str(day)).date()
+    local_keys = set()
+    for ev in local_events:
+        ts, _ = _audit_when(ev)
+        if ts and ts.date() == selected:
+            local_keys.add(_audit_batch_key(ev))
+    label_by_key = {key: key for key in local_keys if key}
+    suggested = set(local_keys)
+    uncertain = set()
+    for raw in lotes:
+        key = _audit_batch_key(raw)
+        if not key.startswith("PK-"):
+            continue
+        label_by_key[key] = _picking_clean(raw.get("lote_nombre") or raw.get("batch_label")) or key
+        begin = _audit_datetime(raw.get("lote_created_at") or raw.get("created_at"))
+        # El UUID PK incluye el instante UTC de creación. El inicio del lote
+        # puede obtenerse de la clave aunque el endpoint no devuelva fecha.
+        if begin is None:
+            match = re.match(r"PK-(\d{14})-", key)
+            if match:
+                try:
+                    begin = _audit_datetime(datetime.strptime(match.group(1), "%Y%m%d%H%M%S").isoformat() + "+00:00")
+                except ValueError:
+                    begin = None
+        if begin is not None and begin.date() > selected and key not in local_keys:
+            continue
+        status = _picking_clean(raw.get("status")).upper()
+        terminal = status in {"CERRADO","CLOSED","ELIMINADO","DELETED"}
+        last = _audit_datetime(raw.get("ultimo_evento") or raw.get("closed_at") or raw.get("deleted_at"))
+        # Para un lote terminado, el último movimiento debe ser del día o posterior.
+        if terminal and last is not None and last.date() < selected and key not in local_keys:
+            continue
+        if key in local_keys or (begin is not None and begin.date() == selected):
+            suggested.add(key)
+        elif terminal and last is None:
+            uncertain.add(key)
+        elif begin is None:
+            uncertain.add(key)
+        else:
+            suggested.add(key)
+    return label_by_key, sorted(suggested), sorted(uncertain - suggested)
+
+
+def _audit_excel(day, ops, technical, scope_lines):
+    """XLSX en memoria con las dependencias ya instaladas en el WMS."""
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    def safe_text(value):
+        if not isinstance(value, str):
+            return value
+        value = ILLEGAL_CHARACTERS_RE.sub(lambda m: f"[0x{ord(m.group()):02X}]", value)
+        # Excel admite 32.767 caracteres por celda. El respaldo original no cambia.
+        if len(value) > 32767:
+            value = value[:32690] + " [TRUNCADO EN EXCEL; VER RESPALDO]"
+        return value
+    wb = Workbook()
+    summary = wb.active
+    summary.title = "Resumen"
+    summary.append(["Auditoría Picking Aurora", str(day)])
+    summary.append(["Movimientos operativos", len(ops)])
+    summary.append(["Registros técnicos", len(technical)])
+    summary.append(["Total de eventos", len(ops) + len(technical)])
+    summary.append(["Alcance de la consulta", "Los registros corresponden a eventos existentes; no prueban identidad personal."])
+    for k, v in scope_lines:
+        summary.append([safe_text(str(k)), safe_text(str(v))])
+    summary.append(["Interpretación", "No sumar cantidades de todos los eventos: una incidencia o un reordenamiento puede producir más de un estado."])
+    summary.append(["Fecha", "Chile; se prioriza la fecha de acción, luego evento/cola; recepción solo como último recurso."])
+    summary.append(["Eventos no disponibles", "Escaneos fallidos y otras acciones no enviadas al respaldo no se pueden reconstruir."])
+    summary.freeze_panes = "A2"
+    summary.column_dimensions["A"].width = 32
+    summary.column_dimensions["B"].width = 105
+    navy = "18365C"
+    white = "FFFFFF"
+    for cell in summary[1]:
+        cell.fill = PatternFill("solid", fgColor=navy)
+        cell.font = Font(color=white, bold=True)
+    for row in summary.iter_rows(min_row=2):
+        row[0].font = Font(bold=True)
+        for cell in row:
+            if cell.data_type == "f":
+                cell.data_type = "s"
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+    widths = [14,15,20,34,32,64,30,20,58,15,15,15,16,22,25,72,20,20,30,48,22]
+    for name, records in (("Movimientos", ops), ("Registros técnicos", technical)):
+        ws = wb.create_sheet(name)
+        ws.append(_AUDIT_COLUMNS)
+        for row_index, data in enumerate(records, start=2):
+            ws.append([safe_text(data.get(k)) for k in _AUDIT_COLUMNS])
+            # row_index evita recalcular max_row por cada registro (coste cuadrático).
+            # Preservar SKU/IDs y evitar que notas se ejecuten como fórmulas.
+            for cell in ws[row_index]:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+        for cell in ws[1]:
+            cell.fill = PatternFill("solid", fgColor=navy)
+            cell.font = Font(color=white, bold=True)
+            cell.alignment = Alignment(vertical="center")
+        ws.freeze_panes = "D2"
+        ws.auto_filter.ref = ws.dimensions
+        for i, width in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(i)].width = width
+        ws.row_dimensions[1].height = 21
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _render_picking_audit():
+    st.header("Auditoría Picking")
+    st.caption("Consulta de solo lectura. Identifica puestos y roles tal como aparecen en el respaldo; no identifica a la persona física.")
+    today = datetime.fromisoformat(now_iso()).date()
+    c1, c2 = st.columns([2, 1])
+    day = c1.date_input("Fecha (Chile)", value=today, max_value=today, key="audit_day_ro")
+    refresh = c2.button("Actualizar datos locales", key="audit_refresh_ro", use_container_width=True)
+    day_str = str(day)
+    state_key = "_audit_ro_state_v1"
+    state = st.session_state.get(state_key)
+    if not state or state.get("day") != day_str:
+        state = {"day": day_str, "local": [], "remote": {}, "errors": {}, "lotes": None,
+                 "suggested": [], "uncertain": [], "loaded": False, "invalid": 0, "local_error": ""}
+        refresh = True
+    if refresh or not state["loaded"]:
+        try:
+            state["local"], state["invalid"] = _audit_local_events(day_str)
+            state["local_error"] = ""
+        except Exception as exc:
+            state["local_error"] = f"No se pudo leer la cola local ({type(exc).__name__})."
+        state["loaded"] = True
+        state.pop("xlsx", None)
+    st.session_state[state_key] = state
+
+    # Consulta remota SOLO por acción expresa: no añade tráfico a las PDA ni
+    # ejecuta procedimientos de restauración.
+    with st.expander("Completar historial desde Google Sheets", expanded=False):
+        st.caption("Úsalo para incluir registros anteriores a un reinicio de SQLite. Se consulta el respaldo existente por tanda, sin escribir en Sheets.")
+        if st.button("Buscar tandas del día en Sheets", key="audit_find_lotes_ro"):
+            try:
+                with st.spinner("Consultando índice de tandas…"):
+                    ok, lotes, msg = get_picking_backup_lotes_from_sheets()
+            except Exception as exc:
+                ok, lotes, msg = False, [], type(exc).__name__
+            if ok:
+                labels, suggested, uncertain = _audit_lote_candidates(lotes, day_str, state["local"])
+                state["lotes"] = labels
+                state["suggested"] = suggested
+                state["uncertain"] = uncertain
+                state["index_error"] = ""
+                st.session_state.pop("audit_ro_selected_lotes", None)
+            else:
+                state["index_error"] = msg
+            state.pop("xlsx", None)
+        if state.get("index_error"):
+            st.warning("No se pudo consultar el índice de tandas. Los datos locales siguen disponibles.")
+        if state["lotes"] is not None:
+            st.caption(f"Tandas sugeridas: {len(state['suggested'])}. Sin fecha de cierre verificable: {len(state['uncertain'])}. "
+                       "Puedes elegir también cualquier tanda del índice.")
+            # Protege el servicio existente de consultas masivas accidentales.
+            available = list(dict.fromkeys(state["suggested"] + state["uncertain"] + sorted(state["lotes"])))
+            default = state["suggested"][:6] if state["suggested"] else []
+            selected = st.multiselect(
+                "Tandas a consultar (hasta 6 por vez)", options=available, default=default,
+                max_selections=6, format_func=lambda k: f"{state['lotes'].get(k,k)} · {k}",
+                key="audit_ro_selected_lotes",
+            )
+            if len(state["suggested"]) > 6:
+                st.warning("Hay más de 6 tandas sugeridas. Para revisar todo el día, consulta en grupos; los resultados se acumulan.")
+            if st.button("Leer movimientos de las tandas seleccionadas", key="audit_fetch_ro", disabled=not selected):
+                progress = st.progress(0, text="Leyendo eventos respaldados…")
+                for i, key in enumerate(selected, start=1):
+                    try:
+                        ok, records, msg = get_picking_backup_events_from_sheets(key, max_pages=16)
+                        # No conservar copias de registros ajenos al día en memoria de sesión.
+                        relevant = []
+                        for raw in records:
+                            event = _normalize_picking_sheet_event(raw)
+                            ts, _ = _audit_when(event)
+                            if _audit_is_picking(event) and (ts is None or ts.date().isoformat() == day_str):
+                                # Ya normalizado: no volver a parsear snapshots grandes.
+                                event.pop("items", None)
+                                event.pop("raw_json", None)
+                                relevant.append(event)
+                        if ok:
+                            state["remote"][key] = relevant
+                            state["errors"].pop(key, None)
+                        else:
+                            # Una respuesta incompleta no debe borrar una consulta completa anterior.
+                            if key not in state["remote"] or key in state["errors"]:
+                                state["remote"][key] = relevant
+                                state["errors"][key] = msg
+                    except Exception as exc:
+                        state["errors"][key] = f"{type(exc).__name__}"
+                    progress.progress(i / len(selected), text=f"Tandas consultadas: {i}/{len(selected)}")
+                state.pop("xlsx", None)
+                progress.empty()
+
+    remote_events = [ev for rows in state["remote"].values() for ev in rows]
+    ops, technical, undated = _audit_day_rows(state["local"], remote_events, day_str)
+    loaded = set(state["remote"]) - set(state["errors"])
+    suggested = set(state["suggested"])
+    uncertain = set(state["uncertain"])
+    scope = "Solo cola local; puede ser parcial si SQLite se reinició."
+    if state["lotes"] is not None:
+        missing = suggested - loaded
+        scope = (f"Cola local + {len(loaded)} tanda(s) leída(s) por completo en Sheets. "
+                 f"Pendientes sugeridas: {len(missing)}; con fecha incierta sin consultar: {len(uncertain-loaded)}.")
+    if state["errors"]:
+        st.warning(f"Consultas de Sheets incompletas: {len(state['errors'])}. El informe puede ser parcial; no se reconstruyó ningún dato.")
+    if state["local_error"]:
+        st.warning(state["local_error"])
+    if state["invalid"] or undated:
+        st.warning(f"Registros no interpretables: {state['invalid'] + undated}. No se incluyeron como movimientos del día.")
+    st.info(scope)
+    a, b, c = st.columns(3)
+    a.metric("Movimientos operativos", len(ops))
+    b.metric("Registros técnicos", len(technical))
+    c.metric("Tandas con eventos", len({r["Tanda"] for r in ops + technical}))
+
+    # Exportar todos los eventos disponibles para el día, sin que los filtros
+    # visuales reduzcan involuntariamente el informe diario.
+    scope_lines = [
+        ("Origen y alcance", scope),
+        ("Tandas Sheets leídas", ", ".join(sorted(loaded)) or "Ninguna"),
+        ("Consultas incompletas", ", ".join(sorted(state["errors"])) or "Ninguna"),
+        ("Tandas sugeridas pendientes", ", ".join(sorted(suggested - loaded)) or "Ninguna identificada"),
+        ("Tandas inciertas no consultadas", ", ".join(sorted(uncertain - loaded)) or "Ninguna identificada"),
+        ("Advertencia local", state["local_error"] or "Sin error de lectura"),
+        ("Índice Sheets", "No consultado" if state["lotes"] is None and not state.get("index_error") else
+         ("Consulta fallida" if state.get("index_error") else "Consultado")),
+        ("Registros no interpretables", str(state["invalid"] + undated)),
+        ("Generado", to_chile_display(now_iso())),
+    ]
+    if "xlsx" not in state:
+        try:
+            state["xlsx"] = _audit_excel(day_str, ops, technical, scope_lines)
+        except Exception as exc:
+            st.warning(f"No se pudo preparar el Excel ({type(exc).__name__}). Los registros siguen disponibles en pantalla.")
+    if "xlsx" in state:
+        st.download_button(
+            "⬇️ Descargar Excel del día", data=state["xlsx"],
+            file_name=f"Auditoria_Picking_{day_str}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True, key="audit_dl_ro",
+        )
+    tabs = st.tabs(["Movimientos", "Registros técnicos"])
+    for tab, data, suffix in [(tabs[0], ops, "ops"), (tabs[1], technical, "tech")]:
+        with tab:
+            if not data:
+                st.info("No hay registros disponibles para esta fecha en las fuentes consultadas.")
+                continue
+            df = pd.DataFrame(data, columns=_AUDIT_COLUMNS)
+            x, y, z = st.columns(3)
+            actors = x.multiselect("Puesto / rol", sorted(set(df["Puesto / rol"])), key=f"audit_actor_{suffix}")
+            types = y.multiselect("Movimiento", sorted(set(df["Movimiento"])), key=f"audit_type_{suffix}")
+            search = z.text_input("Buscar SKU, OT, tanda o producto", key=f"audit_search_{suffix}").strip()
+            if actors:
+                df = df[df["Puesto / rol"].isin(actors)]
+            if types:
+                df = df[df["Movimiento"].isin(types)]
+            if search:
+                query = search.casefold()
+                matching = pd.Series(False, index=df.index)
+                for col in ["SKU","OT","Tanda","Nombre tanda","Producto","Nota / detalle"]:
+                    matching |= df[col].astype(str).str.casefold().str.contains(query, regex=False, na=False)
+                df = df[matching]
+            st.caption(f"{len(df)} registros visibles. El Excel incluye todos los registros del día consultados, incluso los técnicos.")
+            st.dataframe(df, column_order=["Hora (Chile)", "Puesto / rol", "Movimiento", "OT", "SKU",
+                "Producto", "Solicitado", "Confirmado", "Faltante", "Modo", "Motivo", "Nota / detalle",
+                "Nombre tanda", "Sincronización", "Origen", "Tanda", "Tipo de evento", "ID evento", "Fecha fuente", "Fecha"],
+                hide_index=True, use_container_width=True)
+
+
+
+def page_picking_audit():
+    # Si una vista o dato de auditoría falla, aislar el error en este módulo.
+    # No se intenta restaurar, reiniciar ni escribir datos como reacción.
+    try:
+        _render_picking_audit()
+    except Exception as exc:
+        st.error(f"No se pudo mostrar Auditoría ({type(exc).__name__}). El resto del WMS sigue disponible en el menú.")
+
+
 def main():
 
     st.set_page_config(page_title="Aurora ML – WMS", layout="wide")
@@ -8280,6 +8819,7 @@ def main():
             "2) Importar ventas",
             "3) Cortes de la tanda (PDF)",
             "4) Administrador",
+            "5) Auditoría",
         ]
         page = st.sidebar.radio("Menú", pages, index=0)
 
@@ -8289,8 +8829,10 @@ def main():
             page_import(inv_map_sku, familia_map_sku)
         elif page.startswith("3"):
             page_cortes_pdf_batch()
-        else:
+        elif page.startswith("4"):
             page_admin()
+        else:
+            page_picking_audit()
 
     # ==========
     # MODO SORTING FLEX / COLECTA
